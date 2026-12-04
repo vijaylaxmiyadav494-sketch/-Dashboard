@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Model Evaluation Dashboard</title>
+<style>
+  :root { --bg:#fff; --card:#f8f9fb; --fg:#1a1a1a; --muted:#6b7280; --line:#e2e5ea; --good:22,163,74; --bad:220,38,38;
+          --c0:#2563eb; --c1:#d97706; --c2:#059669; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111418; --card:#1a1e24; --fg:#e8eaed; --muted:#9aa0a6; --line:#2c323a;
+          --good:74,222,128; --bad:248,113,113; --c0:#60a5fa; --c1:#fbbf24; --c2:#34d399; } }
+  * { box-sizing:border-box }
+  body { margin:0 auto; padding:24px; max-width:1100px; background:var(--bg); color:var(--fg); font:14px/1.5 system-ui,sans-serif }
+  h1 { font-size:22px; margin:0 } h2 { font-size:15px; margin:0 0 10px }
+  .sub { color:var(--muted); margin:2px 0 16px }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px }
+  .stats { display:flex; gap:24px; flex-wrap:wrap; margin-top:8px } .stats b { display:block; font-size:18px }
+  .stats span { color:var(--muted); font-size:12px }
+  .controls { display:flex; gap:20px; flex-wrap:wrap; align-items:center }
+  .controls label { display:flex; gap:8px; align-items:center }
+  input[type=range] { width:220px } input[type=number] { width:64px; padding:4px 6px; background:transparent; color:inherit; border:1px solid var(--line); border-radius:6px }
+  button { padding:5px 10px; border:1px solid var(--line); border-radius:6px; background:transparent; color:inherit; cursor:pointer }
+  table { width:100%; border-collapse:collapse } th,td { padding:7px 10px; text-align:right; border-bottom:1px solid var(--line) }
+  th:first-child,td:first-child { text-align:left } th { font-weight:600; color:var(--muted); font-size:12px }
+  td.best { font-weight:700; color:rgb(var(--good)) }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:6px }
+  .row { display:grid; grid-template-columns:minmax(320px,1fr) 2fr; gap:16px } @media (max-width:800px) { .row { grid-template-columns:1fr } }
+  .cms { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:14px }
+  .cm-title { font-weight:600; margin-bottom:6px } .cm { display:grid; grid-template-columns:auto 1fr 1fr; gap:3px; font-size:12px; align-items:center }
+  .cm .h { color:var(--muted); text-align:center } .cm .rh { color:var(--muted); text-align:right; padding-right:4px }
+  .cell { border-radius:6px; text-align:center; padding:14px 4px; line-height:1.25 } .cell b { font-size:18px; display:block }
+  svg text { fill:var(--muted); font-size:11px } .note { color:var(--muted); font-size:12px; margin-top:8px }
+</style>
+</head>
+<body>
+<h1>Model Evaluation Dashboard</h1>
+<p class="sub" id="dataset-name"></p>
+
+<div class="card"><h2>Why this dataset</h2><p id="rationale" style="margin:0"></p><div class="stats" id="stats"></div></div>
+
+<div class="card">
+  <h2>Decision controls</h2>
+  <div class="controls">
+    <label>Threshold <input type="range" id="thr" min="0" max="100" value="50"> <b id="thr-val">0.50</b></label>
+    <label>Cost of a missed <span class="pos-label"></span> (FN) <input type="number" id="cost-fn" value="10" min="0"></label>
+    <label>Cost of a false alarm (FP) <input type="number" id="cost-fp" value="1" min="0"></label>
+    <button id="jump">Jump to lowest-cost threshold of best model</button>
+  </div>
+  <p class="note">Precision, recall, F1, the confusion matrices and ROC markers all update with the threshold. AUC values are threshold-independent. Metrics are computed on the held-out test set.</p>
+</div>
+
+<div class="card"><h2>Metrics comparison</h2><div style="overflow-x:auto"><table id="table"></table></div>
+  <p class="note">Green = best in column. CV = 5-fold stratified cross-validation on the training split (mean ± std); F1 in CV uses threshold 0.5.</p></div>
+
+<div class="row">
+  <div class="card"><h2>ROC curves</h2><svg id="roc" viewBox="0 0 340 340" width="100%" role="img" aria-label="ROC curves"></svg>
+    <p class="note">Dots mark each model at the chosen threshold.</p></div>
+  <div class="card"><h2>Confusion matrices at the chosen threshold</h2><div class="cms" id="cms"></div></div>
+</div>
+
+<script id="payload" type="application/json">__DATA__</script>
+<script>
+const D = JSON.parse(document.getElementById("payload").textContent);
+const $ = id => document.getElementById(id);
+const COLORS = ["var(--c0)", "var(--c1)", "var(--c2)"];
+const pct = x => (x * 100).toFixed(1) + "%";
+
+function el(tag, attrs = {}, text) {
+  const n = document.createElementNS(tag === "svg" || attrs.ns ? "http://www.w3.org/2000/svg" : "http://www.w3.org/1999/xhtml", tag);
+  for (const [k, v] of Object.entries(attrs)) if (k !== "ns") n.setAttribute(k, v);
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+const svg = (tag, attrs, text) => el(tag, { ...attrs, ns: 1 }, text);
+const html = (tag, attrs, text) => el(tag, attrs, text);
+
+/** Metrics for model m at threshold index i. */
+function at(m, i) {
+  const [tp, fp, fn, tn] = ["tp", "fp", "fn", "tn"].map(k => m.counts[k][i]);
+  const precision = tp + fp ? tp / (tp + fp) : 0, recall = tp + fn ? tp / (tp + fn) : 0;
+  return { tp, fp, fn, tn, precision, recall, f1: precision + recall ? 2 * precision * recall / (precision + recall) : 0 };
+}
+const state = () => ({ i: +$("thr").value, fn: +$("cost-fn").value, fp: +$("cost-fp").value });
+const cost = (m, i, s) => { const c = at(m, i); return c.fn * s.fn + c.fp * s.fp; };
+const bestCostIndex = (m, s) => D.thresholds.reduce((b, _, i) => cost(m, i, s) < cost(m, b, s) ? i : b, 0);
+
+function renderHeader() {
+  const d = D.dataset;
+  $("dataset-name").textContent = `${d.name} — positive class: ${d.positive_label}`;
+  $("rationale").textContent = d.rationale;
+  document.querySelectorAll(".pos-label").forEach(n => n.textContent = d.positive_label.toLowerCase());
+  const stats = [[d.n_samples, "samples"], [d.n_features, "features"], [pct(d.positive_rate), `${d.positive_label} (${d.n_positive})`],
+                 [d.test_size, `test samples (${d.test_positive} positive)`]];
+  $("stats").replaceChildren(...stats.map(([v, l]) => { const s = html("div"); s.append(html("b", {}, String(v)), html("span", {}, l)); return s; }));
+}
+
+function renderTable() {
+  const s = state(), rows = D.models.map(m => ({ m, c: at(m, s.i), cost: cost(m, s.i, s) }));
+  const cols = [
+    ["ROC-AUC", r => r.m.roc_auc, v => v.toFixed(3), 1], ["PR-AUC", r => r.m.pr_auc, v => v.toFixed(3), 1],
+    ["Precision", r => r.c.precision, pct, 1], ["Recall", r => r.c.recall, pct, 1], ["F1", r => r.c.f1, pct, 1],
+    ["CV ROC-AUC", r => r.m.cv_roc_auc[0], (v, r) => `${v.toFixed(3)} ± ${r.m.cv_roc_auc[1].toFixed(3)}`, 1],
+    ["CV F1", r => r.m.cv_f1[0], (v, r) => `${v.toFixed(3)} ± ${r.m.cv_f1[1].toFixed(3)}`, 1],
+    ["Total cost", r => r.cost, v => v.toFixed(0), -1]];
+  const best = cols.map(([, get, , dir]) => dir * Math.max(...rows.map(r => dir * get(r))));
+  const head = html("tr"); head.append(html("th", {}, "Model"), ...cols.map(([n]) => html("th", {}, n)));
+  const body = rows.map((r, k) => {
+    const tr = html("tr"), name = html("td"), dot = html("span", { class: "dot", style: `background:${COLORS[k]}` });
+    name.append(dot, r.m.name); tr.append(name);
+    cols.forEach(([, get, fmt], j) => tr.append(html("td", { class: get(r) === best[j] ? "best" : "" }, fmt(get(r), r))));
+    return tr;
+  });
+  $("table").replaceChildren(head, ...body);
+}
+
+function renderMatrices() {
+  const s = state(), d = D.dataset;
+  $("cms").replaceChildren(...D.models.map((m, k) => {
+    const c = at(m, s.i), wrap = html("div"), grid = html("div", { class: "cm" });
+    const cell = (n, total, good) => {
+      const share = total ? n / total : 0, rgb = good ? "var(--good)" : "var(--bad)";
+      const div = html("div", { class: "cell", style: `background:rgba(${rgb},${(0.08 + share * 0.55).toFixed(2)})` });
+      div.append(html("b", {}, String(n)), html("span", {}, pct(share) + " of row")); return div;
+    };
+    grid.append(html("div"), html("div", { class: "h" }, `Pred. ${d.negative_label}`), html("div", { class: "h" }, `Pred. ${d.positive_label}`),
+      html("div", { class: "rh" }, d.negative_label), cell(c.tn, c.tn + c.fp, true), cell(c.fp, c.tn + c.fp, false),
+      html("div", { class: "rh" }, d.positive_label), cell(c.fn, c.tp + c.fn, false), cell(c.tp, c.tp + c.fn, true));
+    wrap.append(html("div", { class: "cm-title", style: `color:${COLORS[k]}` }, m.name), grid);
+    return wrap;
+  }));
+}
+
+function renderROC() {
+  const S = 340, pad = 36, size = S - pad - 10, x = v => pad + v * size, y = v => 10 + (1 - v) * size;
+  const root = $("roc"), s = state(), nodes = [];
+  for (let t = 0; t <= 1.001; t += 0.25) {
+    nodes.push(svg("line", { x1: x(0), x2: x(1), y1: y(t), y2: y(t), stroke: "var(--line)" }),
+               svg("line", { x1: x(t), x2: x(t), y1: y(0), y2: y(1), stroke: "var(--line)" }),
+               svg("text", { x: pad - 6, y: y(t) + 4, "text-anchor": "end" }, t.toFixed(2)),
+               svg("text", { x: x(t), y: y(0) + 15, "text-anchor": "middle" }, t.toFixed(2)));
+  }
+  nodes.push(svg("line", { x1: x(0), y1: y(0), x2: x(1), y2: y(1), stroke: "var(--muted)", "stroke-dasharray": "4 4" }),
+             svg("text", { x: x(0.5), y: S - 2, "text-anchor": "middle" }, "False positive rate"),
+             svg("text", { x: 10, y: y(0.5), transform: `rotate(-90 10 ${y(0.5)})`, "text-anchor": "middle" }, "True positive rate"));
+  D.models.forEach((m, k) => {
+    const pts = m.roc.fpr.map((f, j) => `${x(f).toFixed(1)},${y(m.roc.tpr[j]).toFixed(1)}`).join(" ");
+    nodes.push(svg("polyline", { points: pts, fill: "none", stroke: COLORS[k], "stroke-width": 2 }));
+    const c = at(m, s.i), P = c.tp + c.fn, N = c.fp + c.tn;
+    const dot = svg("circle", { cx: x(N ? c.fp / N : 0), cy: y(P ? c.tp / P : 0), r: 5, fill: COLORS[k], stroke: "var(--bg)", "stroke-width": 1.5 });
+    dot.append(svg("title", {}, `${m.name}: TPR ${pct(c.recall)}, FPR ${pct(N ? c.fp / N : 0)}`)); nodes.push(dot);
+    nodes.push(svg("rect", { x: x(1) - 148, y: y(0) - 70 + k * 16 - 6, width: 9, height: 9, fill: COLORS[k] }),
+               svg("text", { x: x(1) - 134, y: y(0) - 70 + k * 16 + 3 }, `${m.name} (AUC ${m.roc_auc.toFixed(3)})`));
+  });
+  root.replaceChildren(...nodes);
+}
+
+function renderAll() {
+  $("thr-val").textContent = D.thresholds[$("thr").value].toFixed(2);
+  renderTable(); renderMatrices(); renderROC();
+}
+
+["thr", "cost-fn", "cost-fp"].forEach(id => $(id).addEventListener("input", renderAll));
+$("jump").addEventListener("click", () => {
+  const s = state(), top = D.models.reduce((a, m) => m.roc_auc > a.roc_auc ? m : a);
+  $("thr").value = bestCostIndex(top, s); renderAll();
+});
+renderHeader(); renderAll();
+</script>
+</body>
+</html>
